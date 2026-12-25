@@ -343,6 +343,12 @@ async fn import_cloud_sessions(
         .map_err(AppError::from)
 }
 
+/// Events uploaded / planned in the import that is running (0, 0 when idle).
+#[tauri::command]
+fn import_cloud_sessions_progress() -> (u64, u64) {
+    quick::cloud_sessions::import_progress()
+}
+
 #[tauri::command(async)]
 fn list_sessions(account_id: String) -> Result<Vec<quick::sessions::SessionInfo>, AppError> {
     quick::sessions::list(&profiles::base_dir(), &account_id).map_err(AppError::from)
@@ -595,7 +601,8 @@ pub fn run() {
             cloud_session_messages,
             delete_cloud_sessions,
             stop_cloud_agent,
-            import_cloud_sessions,
+    import_cloud_sessions,
+    import_cloud_sessions_progress,
             device_overview,
             replace_account_device,
             restore_account_device,

@@ -263,6 +263,7 @@ export const exportCloudSessions = (accountId: string, ids: string[], format: "m
   invoke<CloudExport>("export_cloud_sessions", { accountId, ids, format, lang });
 export const importCloudSessions = (sourceAccountId: string, targetAccountId: string, ids: string[]) =>
   invoke<CloudImport[]>("import_cloud_sessions", { sourceAccountId, targetAccountId, ids });
+export const importCloudSessionsProgress = () => invoke<[number, number]>("import_cloud_sessions_progress");
 export const cloudSessionMessages = (accountId: string, sessionId: string, before?: string | null, limit = 25) =>
   invoke<CloudMessagePage>("cloud_session_messages", { accountId, sessionId, before: before ?? null, limit });
 export const localSessionMessages = (accountId: string, sessionId: string) =>

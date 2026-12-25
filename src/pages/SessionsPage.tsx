@@ -8,6 +8,7 @@ import {
   exportCloudSessions,
   exportSessions,
   importCloudSessions,
+  importCloudSessionsProgress,
   listCloudSessionsPage,
   listSessions,
 } from "../lib/api";
@@ -89,6 +90,8 @@ export default function SessionsPage({ accounts }: Props) {
   const [format, setFormat] = useState<"md" | "json">("md");
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState<"" | "export" | "import" | "delete">("");
+  /** events uploaded / planned while an import runs */
+  const [importProgress, setImportProgress] = useState<[number, number] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [preview, setPreview] = useState<Row | null>(null);
@@ -102,6 +105,19 @@ export default function SessionsPage({ accounts }: Props) {
   const sentinel = useRef<HTMLLIElement | null>(null);
 
   useEffect(() => localStorage.setItem("aqm_sessions_tab", source), [source]);
+
+  useEffect(() => {
+    if (busy !== "import") {
+      setImportProgress(null);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      importCloudSessionsProgress()
+        .then((p) => setImportProgress(p))
+        .catch(() => {});
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [busy]);
 
   const account = useMemo(() => accounts.find((a) => a.id === accountId) ?? null, [accounts, accountId]);
   const target = useMemo(() => accounts.find((a) => a.id === targetId) ?? null, [accounts, targetId]);
@@ -419,7 +435,9 @@ export default function SessionsPage({ accounts }: Props) {
           </div>
           <button className="btn primary transferGo" onClick={runImport} disabled={!!busy || selected.size === 0 || !target}>
             {busy === "import" ? <Spinner /> : <Icon name="swap" size={15} />}
-            {busy === "import" ? t.sessions.transferring : t.sessions.transfer(selected.size)}
+            {busy === "import"
+              ? `${t.sessions.transferring}${importProgress && importProgress[1] > 0 ? ` ${importProgress[0]}/${importProgress[1]}` : ""}`
+              : t.sessions.transfer(selected.size)}
           </button>
           <p className="transferHint">
             {targets.length === 0 ? t.sessions.needTwo : selected.size === 0 ? t.sessions.pickHint : t.sessions.copyMessage.split("\n")[0]}

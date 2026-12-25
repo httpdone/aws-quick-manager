@@ -1,39 +1,43 @@
-//! Cloud sessions through the bundled Quick agent.
+//! Cloud sessions through Quick's data plane.
 //!
 //! Quick's renderer reaches session storage through an `invokeAgent` qbs-event
-//! on the tenant data plane. The request needs an SNCS `id_token`, which only
-//! the bundled `quickwork-agent` can mint for an account. This module keeps one
-//! account's outpost alive (see `CachedAgent`) and, on first use:
+//! on the tenant data plane. The request is signed with the account's OIDC
+//! access token — the same one the quota calls use — so this module refreshes
+//! the account's stored credential itself (see `api::refresh_blob`) instead of
+//! starting `quickwork-agent`:
 //!
-//! 1. copies the account's profile into a temporary base,
-//! 2. starts `quickwork-agent --outpost-only` with its own instance token,
-//! 3. reads `/auth/sncs-session`,
-//! 4. calls `invokeAgent` (`api/sessions`, `store/sessions/<id>/messages`, ...),
-//! 5. reuses the agent until the account changes, an account's sign-in or
-//!    files change (`invalidate`), or it is idle,
-//! 6. stops it with every process it started and removes the temporary base.
+//! 1. reads the account's credential blob (the vault, else Quick's own copy),
+//! 2. refreshes it with the refresh token when the access token is missing or
+//!    about to expire, and writes the rotated blob back,
+//! 3. calls `invokeAgent` (`api/sessions`, `store/sessions/<id>/messages`, ...),
+//! 4. keeps the token until the account changes, `invalidate`, or it expires.
+//!
+//! Quick 1.2.5120 no longer accepts this from a copied profile: a
+//! `quickwork-agent --outpost-only` started on a temporary `QUICKWORK_BASE`
+//! answers `/auth/sncs-session` with 401 `session_expired`
+//! (`ensure_fresh: cause=no_refresh_token`), while the data plane accepts the
+//! OIDC access token directly. The old spawn-an-outpost route was replaced by
+//! the token read below, which needs no subprocess and no copy of the profile.
 //!
 //! Listing, previewing and exporting only read. The writes are explicit: moving
 //! sessions to another account (new sessions there, the source untouched) and
-//! deleting sessions the user picked. Local writes are the temporary copy and
-//! the export files.
+//! deleting sessions the user picked. Local writes are the export files.
 
-use super::device;
-use crate::error::AppError;
+use super::api;
+use super::credstore;
+use super::desktop;
 use super::profiles;
 use super::switcher;
-use base64::Engine;
+use super::vault;
+use crate::error::AppError;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
@@ -95,32 +99,33 @@ const MAX_PAGES: usize = 500;
 /// Messages read per session (that endpoint isn't paged here).
 const MESSAGE_LIMIT: usize = 100;
 
-/// Keep one account's outpost alive between requests. Starting the Python
-/// backend and copying the profile costs several seconds, so paging through a
-/// conversation must not do it per page.
+/// Keeps the account's access token between requests so paging through a
+/// conversation does not refresh it per page.
 const AGENT_IDLE: Duration = Duration::from_secs(5 * 60);
-/// Temporary bases this old are left over from a crash.
-const STALE_BASE: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct CachedAgent {
     account_id: String,
     generation: u64,
-    /// the agent's own sign-in was refused; start a new one next time
+    /// the token was refused even after a refresh; reload it next time
     stale: bool,
-    agent: Agent,
-    id_token: String,
+    access_token: String,
     tenant: String,
     usable_until: f64,
     last_used: Instant,
 }
 
 static AGENT: OnceLock<tokio::sync::Mutex<Option<CachedAgent>>> = OnceLock::new();
-static WATCHDOG: AtomicBool = AtomicBool::new(false);
-/// Bumped when an account's sign-in or files change; an agent started under
-/// an older generation is replaced on its next use.
+/// Bumped when an account's sign-in changes; a token read under an older
+/// generation is reloaded on its next use.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-/// The running agent's pid, so exit can end it without waiting for the lock.
-static AGENT_PID: AtomicU32 = AtomicU32::new(0);
+/// Events uploaded and planned in the import that is running (0, 0 when idle).
+static IMPORT_DONE: AtomicU64 = AtomicU64::new(0);
+static IMPORT_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Progress of the import in flight: (events uploaded, events planned).
+pub fn import_progress() -> (u64, u64) {
+    (IMPORT_DONE.load(Ordering::SeqCst), IMPORT_TOTAL.load(Ordering::SeqCst))
+}
 
 fn cache() -> &'static tokio::sync::Mutex<Option<CachedAgent>> {
     AGENT.get_or_init(|| tokio::sync::Mutex::new(None))
@@ -128,6 +133,14 @@ fn cache() -> &'static tokio::sync::Mutex<Option<CachedAgent>> {
 
 fn now_secs() -> f64 {
     chrono::Utc::now().timestamp() as f64
+}
+
+/// Whether the stored access token is missing or close enough to its expiry
+/// that it should be refreshed before use.
+fn needs_refresh(v: &Value, now: f64) -> bool {
+    let expiry = v.get("access_token_expiry").and_then(Value::as_f64).unwrap_or(0.0);
+    let missing = v.get("access_token").and_then(Value::as_str).unwrap_or("").is_empty();
+    missing || expiry <= now + 60.0
 }
 
 /// Unix seconds from seconds, milliseconds or an RFC 3339 string; 0 when unknown.
@@ -155,26 +168,28 @@ impl CachedAgent {
         self.refresh().await
     }
 
+    /// Re-read the account's credential and get a fresh access token, whatever
+    /// its stored expiry says (the server may have refused it early).
     async fn refresh(&mut self) -> Result<(), CloudError> {
-        let (id_token, tenant, usable_until) = self.agent.sncs().await?;
-        self.id_token = id_token;
+        let (access_token, tenant, usable_until) = access_for(&self.account_id, true).await?;
+        self.access_token = access_token;
         self.tenant = tenant;
         self.usable_until = usable_until;
         Ok(())
     }
 
     /// Run a request with the current token. When the cloud refuses it, get
-    /// a new token and try once more; refused again, the agent is replaced on
+    /// a new token and try once more; refused again, the token is reloaded on
     /// the next request.
     async fn call<T, F, Fut>(&mut self, f: F) -> Result<T, CloudError>
     where
         F: Fn(String, String) -> Fut,
         Fut: Future<Output = Result<T, CloudError>>,
     {
-        match f(self.id_token.clone(), self.tenant.clone()).await {
+        match f(self.access_token.clone(), self.tenant.clone()).await {
             Err(CloudError::Unauthorized(_)) => {
                 self.refresh().await?;
-                let again = f(self.id_token.clone(), self.tenant.clone()).await;
+                let again = f(self.access_token.clone(), self.tenant.clone()).await;
                 if matches!(again, Err(CloudError::Unauthorized(_))) {
                     self.stale = true;
                 }
@@ -185,84 +200,81 @@ impl CachedAgent {
     }
 }
 
-/// Dropping an agent kills its processes and deletes its files, which blocks;
-/// keep that off the async workers.
-fn retire<T: Send + 'static>(old: T) {
-    tokio::task::spawn_blocking(move || drop(old));
+/// The account's stored credential blob: the tool's vault first, else the
+/// copy Quick keeps in the OS credential store.
+fn stored_blob(account_id: &str) -> Result<String, CloudError> {
+    let store = credstore::system();
+    if let Some(blob) = vault::get_blob(store.as_ref(), account_id).map_err(|e| CloudError::Session(e.to_string()))? {
+        return Ok(blob);
+    }
+    let manifest = profiles::read(&profiles::base_dir()).map_err(|e| CloudError::Api(e.to_string()))?;
+    let entry = manifest.entries.iter().find(|e| e.id == account_id).ok_or_else(|| CloudError::NoAccount(account_id.to_string()))?;
+    credstore::read_session_text(store.as_ref(), &profiles::credential_target(entry))
+        .map_err(|e| CloudError::Session(e.to_string()))?
+        .ok_or_else(|| CloudError::Session("没有这个账号的登录凭据，先在 Quick 里登录一次".into()))
 }
 
-/// Remove temporary bases a crashed run left behind.
-fn remove_stale_bases() {
-    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with("aqm-cloud-") {
-            continue;
+/// Access token and tenant for a data-plane request.
+///
+/// The token is refreshed with the stored refresh token when it is missing or
+/// about to expire, or when `force` is set (a call the server refused). The
+/// refreshed blob is written back to the vault, and to Quick's own credential
+/// when Quick is closed so the next account sync doesn't put the older token
+/// back (same as `account_usage`).
+async fn access_for(account_id: &str, force: bool) -> Result<(String, String, f64), CloudError> {
+    let id = account_id.to_string();
+    let original = tokio::task::spawn_blocking(move || stored_blob(&id)).await.map_err(|e| CloudError::Api(e.to_string()))??;
+    let mut blob = original.clone();
+    let mut v: Value = serde_json::from_str(&blob).map_err(|e| CloudError::Session(format!("登录凭据不是 JSON：{e}")))?;
+    let can_refresh = !v.get("refresh_token").and_then(Value::as_str).unwrap_or("").is_empty();
+    if force || needs_refresh(&v, now_secs()) {
+        if !can_refresh {
+            return Err(CloudError::Session("登录凭据里没有 refresh_token，请重新登录这个账号".into()));
         }
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > STALE_BASE);
-        if old {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-fn start_watchdog() {
-    if WATCHDOG.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    tokio::task::spawn_blocking(remove_stale_bases);
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            let mut slot = cache().lock().await;
-            if slot.as_ref().is_some_and(|c| c.last_used.elapsed() >= AGENT_IDLE) {
-                retire(slot.take());
+        blob = api::refresh_blob(&api::client(), &original).await.map_err(|e| match e {
+            api::ApiError::Auth(message) => CloudError::Unauthorized(message),
+            api::ApiError::Http(message) => CloudError::Api(message),
+        })?;
+        let id = account_id.to_string();
+        let saved = blob.clone();
+        // file locks, the credential store and a process lookup: all blocking
+        let _ = tokio::task::spawn_blocking(move || {
+            let store = credstore::system();
+            let _ = vault::upsert(&vault::dir(), store.as_ref(), &id, &saved);
+            if let Ok(_guard) = switcher::lock_desktop_writes()
+                && matches!(desktop::find_recent(), Ok(None))
+            {
+                let _ = switcher::write_desktop_blob(&profiles::base_dir(), store.as_ref(), &id, &saved);
             }
-        }
-    });
+        })
+        .await;
+        v = serde_json::from_str(&blob).map_err(|e| CloudError::Session(format!("登录凭据不是 JSON：{e}")))?;
+    }
+    let access_token = v.get("access_token").and_then(Value::as_str).unwrap_or("").to_string();
+    let tenant = v.get("tenant_url").and_then(Value::as_str).unwrap_or("").trim_end_matches('/').to_string();
+    let expiry = v.get("access_token_expiry").and_then(Value::as_f64).unwrap_or(0.0);
+    if access_token.is_empty() || tenant.is_empty() {
+        return Err(CloudError::Session("登录凭据缺少 access_token 或 tenant_url".into()));
+    }
+    Ok((access_token, tenant, expiry.max(now_secs() + 60.0)))
 }
 
-/// Reuse the account's outpost; start a new one for another account, after
-/// `invalidate`, or when the old one is idle or refused.
+/// Reuse the account's access token; reload it for another account, after
+/// `invalidate`, when it was refused, or after the idle window.
 async fn acquire(account_id: &str) -> Result<tokio::sync::MutexGuard<'static, Option<CachedAgent>>, CloudError> {
-    start_watchdog();
     let generation = GENERATION.load(Ordering::SeqCst);
     let mut slot = cache().lock().await;
     let replace = match slot.as_ref() {
         None => true,
-        Some(c) => {
-            c.account_id != account_id || c.generation != generation || c.stale || c.last_used.elapsed() >= AGENT_IDLE
-        }
+        Some(c) => c.account_id != account_id || c.generation != generation || c.stale || c.last_used.elapsed() >= AGENT_IDLE,
     };
     if replace {
-        retire(slot.take());
-        let id = account_id.to_string();
-        let agent = tokio::task::spawn_blocking(move || Agent::start(&id))
-            .await
-            .map_err(|e| CloudError::Spawn(e.to_string()))??;
-        let ready = match agent.wait_ready().await {
-            Ok(()) => agent.sncs().await,
-            Err(e) => Err(e),
-        };
-        let (id_token, tenant, usable_until) = match ready {
-            Ok(v) => v,
-            Err(e) => {
-                retire(agent);
-                return Err(e);
-            }
-        };
+        let (access_token, tenant, usable_until) = access_for(account_id, false).await?;
         *slot = Some(CachedAgent {
             account_id: account_id.to_string(),
             generation,
             stale: false,
-            agent,
-            id_token,
+            access_token,
             tenant,
             usable_until,
             last_used: Instant::now(),
@@ -274,32 +286,23 @@ async fn acquire(account_id: &str) -> Result<tokio::sync::MutexGuard<'static, Op
     Ok(slot)
 }
 
-/// Stop the cached outpost and wait until it is gone.
+/// Forget the cached token.
 pub async fn shutdown() {
-    let old = cache().lock().await.take();
-    if let Some(old) = old {
-        let _ = tokio::task::spawn_blocking(move || drop(old)).await;
-    }
+    cache().lock().await.take();
 }
 
 /// An account was switched, signed in again, removed or restored: the cached
-/// outpost runs on the old files, so the next request starts a new one.
+/// token may belong to the old sign-in, so the next request reads it again.
 pub fn invalidate() {
     GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
-/// For app exit: never wait for a request that holds the outpost (a transfer
-/// can take a minute); end its processes directly instead.
+/// For app exit: clear the cache without waiting for a request that holds it.
 pub fn shutdown_now() {
     if let Some(lock) = AGENT.get()
         && let Ok(mut slot) = lock.try_lock()
     {
-        drop(slot.take());
-        return;
-    }
-    let pid = AGENT_PID.swap(0, Ordering::SeqCst);
-    if pid != 0 {
-        kill_pid_tree(pid);
+        slot.take();
     }
 }
 
@@ -328,6 +331,24 @@ fn session_of(item: &Value) -> Option<CloudSession> {
     })
 }
 
+/// The sessions of one page: `sessions` plus `completeSections`, de-duplicated
+/// by id. Sessions that live in a folder are not in `sessions`; Quick's own
+/// renderer merges `completeSections` (first page only) the same way.
+fn sessions_in(body: &Value) -> Vec<CloudSession> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for key in ["sessions", "completeSections"] {
+        for item in body.get(key).and_then(Value::as_array).into_iter().flatten() {
+            if let Some(s) = session_of(item)
+                && seen.insert(s.id.clone())
+            {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
 /// Every session of the account, following `nextCursor` until it runs out.
 /// The API reports neither a total nor a "has more" flag.
 async fn list_all(client: &Client, token: &str, tenant: &str) -> Result<Vec<CloudSession>, CloudError> {
@@ -337,10 +358,8 @@ async fn list_all(client: &Client, token: &str, tenant: &str) -> Result<Vec<Clou
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PAGES {
         let body = invoke(client, token, tenant, &page_path(cursor.as_deref()), json!({ "_method": "GET", "limit": PAGE_SIZE }), json!({})).await?;
-        for item in body.get("sessions").and_then(Value::as_array).into_iter().flatten() {
-            if let Some(s) = session_of(item)
-                && ids.insert(s.id.clone())
-            {
+        for s in sessions_in(&body) {
+            if ids.insert(s.id.clone()) {
                 out.push(s);
             }
         }
@@ -351,286 +370,6 @@ async fn list_all(client: &Client, token: &str, tenant: &str) -> Result<Vec<Clou
         }
     }
     Ok(out)
-}
-
-fn token() -> String {
-    let bytes: [u8; 32] = rand::random();
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-}
-
-fn free_port() -> Result<u16, CloudError> {
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| CloudError::Spawn(e.to_string()))?;
-    Ok(listener.local_addr().map_err(|e| CloudError::Spawn(e.to_string()))?.port())
-}
-
-fn agent_path() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        candidates.push(PathBuf::from(&appdata).join("quickwork").join("agent").join("quickwork-agent.exe"));
-    }
-    if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(&localappdata).join("quickwork").join("agent").join("quickwork-agent.exe"));
-    }
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join("Library/Application Support/quickwork/agent/quickwork-agent"));
-    }
-    for dir in super::desktop::install_dirs() {
-        candidates.push(dir.join("resources").join("agent").join("quickwork-agent.exe"));
-        candidates.push(dir.join("resources").join("agent").join("quickwork-agent"));
-    }
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-/// Folders of a profile the backend doesn't need to sign in. The session
-/// store and the knowledge base can be large, and Quick may be writing them;
-/// an account with neither (a freshly added one) already lists its cloud
-/// sessions fine.
-const SKIP_DIRS: &[&str] = &["knowledge_storage", "sessions", "logs", "cache", "Cache", "metrics"];
-/// Larger files are databases or caches, not sign-in state.
-const MAX_COPY: u64 = 16 * 1024 * 1024;
-
-fn copy_profile(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let from = entry.path();
-        let name = entry.file_name();
-        let to = dst.join(&name);
-        let meta = entry.metadata()?;
-        if meta.is_dir() {
-            if !SKIP_DIRS.iter().any(|s| name.to_string_lossy() == *s) {
-                copy_profile(&from, &to)?;
-            }
-        } else if meta.len() <= MAX_COPY {
-            fs::copy(&from, &to)?;
-        }
-    }
-    Ok(())
-}
-
-struct Agent {
-    child: Child,
-    port: u16,
-    token: String,
-    base: PathBuf,
-}
-
-impl Agent {
-    fn start(account_id: &str) -> Result<Self, CloudError> {
-        let real_base = profiles::base_dir();
-        let manifest = profiles::read(&real_base).map_err(|e| CloudError::Api(e.to_string()))?;
-        let entry = manifest
-            .entries
-            .iter()
-            .find(|e| e.id == account_id)
-            .cloned()
-            .ok_or_else(|| CloudError::NoAccount(account_id.to_string()))?;
-        let source = device::profile_dir(&real_base, &entry);
-        if !source.is_dir() {
-            return Err(CloudError::NoProfile);
-        }
-        let agent = agent_path().ok_or(CloudError::NoAgent)?;
-
-        let root = std::env::temp_dir().join(format!("aqm-cloud-{}", token()));
-        let result = Self::spawn_in(root.clone(), &real_base, &source, &agent, entry);
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&root);
-        }
-        result
-    }
-
-    /// Prepare the temp base under `root` and start the agent there. The
-    /// caller removes `root` if this fails.
-    fn spawn_in(root: PathBuf, real_base: &Path, source: &Path, agent: &Path, entry: profiles::ProfileEntry) -> Result<Self, CloudError> {
-        let base = root.join("base");
-        let profile = base.join("profiles").join(&entry.id);
-        fs::create_dir_all(&profile)?;
-        copy_profile(source, &profile)?;
-        for name in ["device_configuration_id", "device_space_id"] {
-            let from = real_base.join(name);
-            if from.is_file() {
-                fs::copy(&from, base.join(name))?;
-            }
-        }
-        let mut temp_manifest = profiles::Manifest { version: 1, entries: vec![], last_active: Some(entry.id.clone()), extra: Default::default() };
-        let mut entry = entry;
-        entry.data_path = format!("profiles/{}", entry.id);
-        temp_manifest.entries.push(entry);
-        profiles::write(&base, &temp_manifest).map_err(|e| CloudError::Api(e.to_string()))?;
-
-        let port = free_port()?;
-        let token = token();
-        let mut command = Command::new(agent);
-        command
-            .args(["--outpost-only", "--manifest", "desktop", "--port", &port.to_string()])
-            .env("QUICKWORK_BASE", &base)
-            .env("QUICKWORK_ROOT", &profile)
-            .env("QUICKWORK_CLOUD_MODE", "1")
-            .env("QUICKWORK_OUTPOST_PORT", port.to_string())
-            .env("QUICKWORK_BUILD_STAGE", "prod")
-            .env("QUICKWORK_PROFILE_STAGE", "prod")
-            .env("PYTHONUNBUFFERED", "1")
-            .env("PYTHONUTF8", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
-        }
-        // its own process group, so everything it starts can be ended with it
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let mut child = command.spawn().map_err(|e| CloudError::Spawn(e.to_string()))?;
-        #[cfg(windows)]
-        job::adopt(&child);
-        AGENT_PID.store(child.id(), Ordering::SeqCst);
-        if let Some(stdin) = child.stdin.as_mut() {
-            let _ = writeln!(stdin, "{token}");
-        }
-        Ok(Agent { child, port, token, base: root })
-    }
-
-    fn auth_header(&self) -> String {
-        format!("Bearer {}", self.token)
-    }
-
-    async fn wait_ready(&self) -> Result<(), CloudError> {
-        let client = Client::builder().timeout(Duration::from_secs(5)).build().map_err(|e| CloudError::NotReady(e.to_string()))?;
-        let url = format!("http://127.0.0.1:{}/health", self.port);
-        for _ in 0..120 {
-            if let Ok(r) = client.get(&url).header("Authorization", self.auth_header()).send().await
-                && r.status().is_success()
-            {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        Err(CloudError::NotReady("health check timed out".into()))
-    }
-
-    async fn sncs(&self) -> Result<(String, String, f64), CloudError> {
-        let client = Client::builder().timeout(Duration::from_secs(20)).build().map_err(|e| CloudError::Session(e.to_string()))?;
-        let url = format!("http://127.0.0.1:{}/auth/sncs-session", self.port);
-        let r = client
-            .get(&url)
-            .header("Authorization", self.auth_header())
-            .send()
-            .await
-            .map_err(|e| CloudError::Session(e.to_string()))?;
-        let status = r.status();
-        let text = r.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(CloudError::Session(format!("HTTP {status}: {}", text.chars().take(200).collect::<String>())));
-        }
-        let v: Value = serde_json::from_str(&text).map_err(|e| CloudError::Session(e.to_string()))?;
-        let id_token = v.get("id_token").and_then(Value::as_str).unwrap_or_default().to_string();
-        let tenant = v.get("tenant_url").and_then(Value::as_str).unwrap_or_default().trim_end_matches('/').to_string();
-        let usable_until = Some(as_secs(v.get("usable_until"))).filter(|t| *t > 0.0).unwrap_or_else(|| now_secs() + 300.0);
-        if id_token.is_empty() || tenant.is_empty() {
-            return Err(CloudError::Session("response is missing id_token or tenant_url".into()));
-        }
-        Ok((id_token, tenant, usable_until))
-    }
-}
-
-/// End a process and everything it started (the agent launches helpers
-/// such as its sandbox). Killing only the agent would leave those running.
-fn kill_pid_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(0x0800_0000)
-            .output();
-    }
-    #[cfg(unix)]
-    {
-        // the agent leads its own process group
-        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).output();
-    }
-}
-
-fn kill_tree(child: &mut Child) {
-    kill_pid_tree(child.id());
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Windows: the agent joins a job that is closed, and its processes ended,
-/// when this process ends, so it can't outlive the manager even after a crash,
-/// a kill from Task Manager or the updater closing the app.
-#[cfg(windows)]
-mod job {
-    use std::os::windows::io::AsRawHandle;
-    use std::sync::OnceLock;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_LIMIT_INFORMATION,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
-    };
-    use windows::core::PCWSTR;
-
-    struct Job(HANDLE);
-    // a kernel handle, usable from any thread
-    unsafe impl Send for Job {}
-    unsafe impl Sync for Job {}
-
-    static JOB: OnceLock<Option<Job>> = OnceLock::new();
-
-    fn job() -> Option<&'static Job> {
-        JOB.get_or_init(|| {
-            let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
-                BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
-                    LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            // SAFETY: a new unnamed job; `info` outlives the call. The handle is
-            // never closed: the system closes it when this process ends.
-            unsafe {
-                let handle = CreateJobObjectW(None, PCWSTR::null()).ok()?;
-                SetInformationJobObject(
-                    handle,
-                    JobObjectExtendedLimitInformation,
-                    std::ptr::from_ref(&info).cast(),
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )
-                .ok()?;
-                Some(Job(handle))
-            }
-        })
-        .as_ref()
-    }
-
-    pub fn adopt(child: &std::process::Child) {
-        if let Some(job) = job() {
-            // SAFETY: the child's process handle is open while `child` lives
-            unsafe {
-                let _ = AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle()));
-            }
-        }
-    }
-}
-
-impl Drop for Agent {
-    fn drop(&mut self) {
-        let _ = AGENT_PID.compare_exchange(self.child.id(), 0, Ordering::SeqCst, Ordering::SeqCst);
-        kill_tree(&mut self.child);
-        // a process that just died can hold its files for a moment on Windows
-        for _ in 0..5 {
-            if fs::remove_dir_all(&self.base).is_ok() || !self.base.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    }
 }
 
 fn body_of(resp: &Value) -> Result<Value, CloudError> {
@@ -714,7 +453,7 @@ pub async fn list_page(account_id: &str, cursor: Option<String>, limit: usize) -
             async move { invoke(client, &token, &tenant, &path, query, json!({})).await }
         })
         .await?;
-    let sessions = body.get("sessions").and_then(Value::as_array).into_iter().flatten().filter_map(session_of).collect();
+    let sessions = sessions_in(&body);
     // a cursor that points back at itself would page forever
     let next_cursor = next_cursor(&body).filter(|c| Some(c.as_str()) != cursor.as_deref());
     Ok(CloudSessionPage { sessions, next_cursor })
@@ -761,7 +500,7 @@ pub async fn export(base: &Path, account_id: &str, ids: &[String], format: &str,
             async move { list_all(client, &token, &tenant).await }
         })
         .await?;
-    let id_token = cached.id_token.clone();
+    let id_token = cached.access_token.clone();
     let tenant = cached.tenant.clone();
     let selected: Vec<CloudSession> = if ids.is_empty() {
         all
@@ -946,6 +685,7 @@ async fn copy_one(client: &Client, token: &str, tenant: &str, source_id: &str, e
             break;
         }
         uploaded += 1;
+        IMPORT_DONE.fetch_add(1, Ordering::SeqCst);
     }
     if failed.is_none() && uploaded == 0 {
         failed = Some(CloudError::NothingUploaded);
@@ -978,28 +718,47 @@ pub async fn import_to_account(
     let client = Client::builder().timeout(Duration::from_secs(90)).build().map_err(|e| CloudError::Api(e.to_string()))?;
     let mut sources: Vec<(String, Vec<Value>)> = Vec::new();
     for id in ids {
-        let events = fetch_events(&client, &source.id_token, &source.tenant, id).await?;
+        let events = fetch_events(&client, &source.access_token, &source.tenant, id).await?;
         if events.is_empty() {
             return Err(CloudError::NoEvents(id.clone()));
         }
         sources.push((id.clone(), events));
     }
     drop(source_slot);
+    let total: u64 = sources
+        .iter()
+        .flat_map(|(_, events)| events)
+        .filter(|e| e.get("type").and_then(Value::as_str).is_some_and(|t| !t.is_empty() && t != "session_created"))
+        .count() as u64;
+    IMPORT_DONE.store(0, Ordering::SeqCst);
+    IMPORT_TOTAL.store(total, Ordering::SeqCst);
 
-    let mut target_slot = acquire(target_account).await?;
-    let target = target_slot.as_mut().expect("acquire inserts");
-    let mut imports = Vec::new();
-    for (source_id, events) in sources {
-        match copy_one(&client, &target.id_token, &target.tenant, &source_id, events).await {
-            Ok(done) => imports.push(done),
-            // nothing moved and nothing left over: the plain error says it all
-            Err((e, None)) if imports.is_empty() => return Err(e),
-            Err((e, left_behind)) => {
-                return Err(CloudError::ImportFailed { done: imports.len(), left_behind, detail: e.to_string() });
+    // Take a copy of the target's token and let the cache go before uploading:
+    // an import can run for minutes (hundreds of one-by-one event POSTs), and
+    // holding the cache lock that long blocks every other list/preview call.
+    let (target_token, target_tenant) = {
+        let mut target_slot = acquire(target_account).await?;
+        let target = target_slot.as_mut().expect("acquire inserts");
+        (target.access_token.clone(), target.tenant.clone())
+    };
+    let result = async {
+        let mut imports = Vec::new();
+        for (source_id, events) in sources {
+            match copy_one(&client, &target_token, &target_tenant, &source_id, events).await {
+                Ok(done) => imports.push(done),
+                // nothing moved and nothing left over: the plain error says it all
+                Err((e, None)) if imports.is_empty() => return Err(e),
+                Err((e, left_behind)) => {
+                    return Err(CloudError::ImportFailed { done: imports.len(), left_behind, detail: e.to_string() });
+                }
             }
         }
+        Ok(imports)
     }
-    Ok(imports)
+    .await;
+    IMPORT_DONE.store(0, Ordering::SeqCst);
+    IMPORT_TOTAL.store(0, Ordering::SeqCst);
+    result
 }
 
 #[cfg(test)]
@@ -1007,29 +766,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn profile_copy_keeps_sign_in_files_and_skips_big_data() {
-        let root = std::env::temp_dir().join(format!("aqm-cloudcopy-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let src = root.join("src");
-        fs::create_dir_all(src.join("knowledge_storage")).unwrap();
-        fs::create_dir_all(src.join("sessions")).unwrap();
-        fs::create_dir_all(src.join("agents")).unwrap();
-        fs::write(src.join("device_id"), "dev-1").unwrap();
-        fs::write(src.join("agents").join("a.json"), "{}").unwrap();
-        fs::write(src.join("knowledge_storage").join("knowledge_v1.db"), "x").unwrap();
-        fs::write(src.join("sessions").join("sessions.db"), "x").unwrap();
-        let big = fs::File::create(src.join("big.db")).unwrap();
-        big.set_len(MAX_COPY + 1).unwrap();
-        drop(big);
+    fn an_expiring_access_token_is_refreshed_before_use() {
+        let fresh = json!({ "access_token": "a", "access_token_expiry": 2000.0 });
+        assert!(!needs_refresh(&fresh, 1000.0));
+        // inside the 60-second margin
+        assert!(needs_refresh(&fresh, 1950.0));
+        // a far-future expiry does not save a blob without an access token
+        let missing = json!({ "access_token_expiry": 9999999999.0_f64 });
+        assert!(needs_refresh(&missing, 1000.0));
+    }
 
-        let dst = root.join("dst");
-        copy_profile(&src, &dst).unwrap();
-        assert_eq!(fs::read_to_string(dst.join("device_id")).unwrap(), "dev-1");
-        assert!(dst.join("agents").join("a.json").is_file());
-        assert!(!dst.join("knowledge_storage").exists());
-        assert!(!dst.join("sessions").exists());
-        assert!(!dst.join("big.db").exists());
-        let _ = fs::remove_dir_all(&root);
+    #[test]
+    fn folder_sessions_come_from_complete_sections_too() {
+        let body = json!({
+            "sessions": [{ "id": "a", "title": "A" }],
+            "completeSections": [
+                { "id": "b", "title": "B", "folder_id": "f1" },
+                { "id": "a", "title": "A" }
+            ]
+        });
+        let got = sessions_in(&body);
+        assert_eq!(got.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+    }
+
+    /// Reads this machine's active account through the data plane; run with
+    /// `cargo test --lib live_cloud -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_cloud_lists_the_active_accounts_sessions() {
+        let manifest = profiles::read(&profiles::base_dir()).unwrap();
+        let id = manifest.last_active.expect("no active account");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let page = rt.block_on(list_page(&id, None, 5)).unwrap();
+        println!("{}: {} sessions, next={:?}", id, page.sessions.len(), page.next_cursor);
+        assert!(!page.sessions.is_empty());
+        let first = page.sessions.first().unwrap().id.clone();
+        let page = rt.block_on(messages(Path::new(""), &id, &first, None, 5)).unwrap();
+        println!("first session {}: {} messages", first, page.messages.len());
     }
 
     #[test]
